@@ -9,6 +9,14 @@ const MAX_HP = 150;
 const MAX_SHIELD = 100;
 const RESPAWN_LOCKOUT_MS = 5000;
 const DEFAULT_MATCH_DURATION = 180;
+const ROYALE_HIDE_SECONDS = 60;
+const ROYALE_SQUADS = ['alpha', 'bravo', 'charlie', 'delta'];
+const ROYALE_PHASES = [
+  { holdSec: 30, shrinkSec: 40, nextRatio: 0.6, dps: 4, label: 'PHASE 1' },
+  { holdSec: 25, shrinkSec: 35, nextRatio: 0.3, dps: 8, label: 'PHASE 2' },
+  { holdSec: 20, shrinkSec: 30, nextRatio: 0.12, dps: 14, label: 'PHASE 3' },
+  { holdSec: 15, shrinkSec: 25, nextRatio: 0.0, dps: 22, label: 'FINAL ZONE' },
+];
 const BOT_ID = '__TEST_BOT__';
 
 const app = express();
@@ -24,7 +32,70 @@ const rooms = new Map();
 const socketToRoom = new Map();
 
 function getMaxPlayersForMode(mode) {
+  if (mode === 'royale') return 16; // 4 squads × 4 players
   return mode === 'tdm' ? 6 : 4; // Teams 3v3 (6p), FFA & Overdrive (4p)
+}
+
+function clampArenaRadius(r) {
+  const n = Number(r);
+  if (!Number.isFinite(n)) return 100;
+  return Math.max(50, Math.min(300, Math.round(n)));
+}
+
+function pickRandomNextCircle(center, radius, nextRadius, arenaRadius) {
+  const maxOffset = Math.max(0, radius - nextRadius);
+  const angle = Math.random() * Math.PI * 2;
+  const dist = Math.random() * maxOffset * 0.72;
+  let nx = center.x + Math.cos(angle) * dist;
+  let nz = center.z + Math.sin(angle) * dist;
+  // Keep next circle comfortably inside the outer 100m arena boundary
+  const maxFromOrigin = Math.max(0, arenaRadius - nextRadius);
+  const dOrigin = Math.hypot(nx, nz);
+  if (dOrigin > maxFromOrigin && dOrigin > 0) {
+    nx = (nx / dOrigin) * maxFromOrigin;
+    nz = (nz / dOrigin) * maxFromOrigin;
+  }
+  return { x: Number(nx.toFixed(1)), z: Number(nz.toFixed(1)) };
+}
+
+function createInitialZoneState(arenaRadius, centerLat = null, centerLng = null) {
+  const nextRadius = Number((arenaRadius * ROYALE_PHASES[0].nextRatio).toFixed(1));
+  const nextCenter = pickRandomNextCircle({ x: 0, z: 0 }, arenaRadius, nextRadius, arenaRadius);
+  return {
+    arenaRadius,
+    centerLat,
+    centerLng,
+    phase: 0, // 0 = 1-minute HIDE & POSITION phase
+    phaseLabel: 'HIDE & POSITION',
+    phaseTimeRemaining: ROYALE_HIDE_SECONDS,
+    shrinking: false,
+    damagePerSec: 0,
+    currentCenter: { x: 0, z: 0 },
+    currentRadius: arenaRadius,
+    nextCenter,
+    nextRadius,
+    _startCenter: { x: 0, z: 0 },
+    _startRadius: arenaRadius,
+    _phaseTotalSec: ROYALE_HIDE_SECONDS,
+  };
+}
+
+function serializeZone(z) {
+  if (!z) return undefined;
+  return {
+    arenaRadius: z.arenaRadius,
+    centerLat: z.centerLat,
+    centerLng: z.centerLng,
+    phase: z.phase,
+    phaseLabel: z.phaseLabel,
+    phaseTimeRemaining: Math.max(0, Math.ceil(z.phaseTimeRemaining)),
+    shrinking: z.shrinking,
+    damagePerSec: z.damagePerSec,
+    currentCenter: { x: Number(z.currentCenter.x.toFixed(1)), z: Number(z.currentCenter.z.toFixed(1)) },
+    currentRadius: Number(z.currentRadius.toFixed(1)),
+    nextCenter: z.nextCenter,
+    nextRadius: z.nextRadius,
+  };
 }
 
 function generateRoomCode() {
@@ -57,32 +128,54 @@ function createPlayer({ id, callsign, team, isHost = false, isBot = false, weapo
     alive: true,
     respawnAt: 0,
     weaponId: weaponId || 'viper',
+    x: 0,
+    z: 0,
+    heading: 0,
+    gpsAccuracy: undefined,
+    outsideZone: false,
   };
 }
 
 function syncTestBot(room) {
-  const existingIdx = room.players.findIndex((p) => p.id === BOT_ID);
-  if (room.testBotEnabled) {
-    const botTeam = room.mode === 'tdm' ? 'red' : 'none';
-    const botWeapon = room.mode === 'overdrive' ? 'rhino' : 'viper';
-    if (existingIdx === -1) {
-      room.players.push(
-        createPlayer({
-          id: BOT_ID,
-          callsign: room.mode === 'overdrive' ? 'APEX-BOT' : 'SIM-TARGET',
-          team: botTeam,
-          isHost: false,
-          isBot: true,
-          weaponId: botWeapon,
-        })
-      );
-    } else {
-      room.players[existingIdx].team = botTeam;
-      room.players[existingIdx].weaponId = botWeapon;
+  // Remove old bots from other modes cleanly when switching modes
+  room.players = room.players.filter((p) => !p.isBot);
+  if (!room.testBotEnabled) return;
+
+  if (room.mode === 'royale') {
+    const r = room.arenaRadius || 100;
+    const bots = [
+      { id: BOT_ID, callsign: 'BRV-BOT', team: 'bravo', x: r * 0.34, z: -r * 0.28 },
+      { id: '__ROYALE_BOT_2__', callsign: 'CHL-BOT', team: 'charlie', x: -r * 0.32, z: r * 0.25 },
+      { id: '__ROYALE_BOT_3__', callsign: 'DLT-BOT', team: 'delta', x: r * 0.14, z: r * 0.38 },
+    ];
+    for (const b of bots) {
+      const p = createPlayer({
+        id: b.id,
+        callsign: b.callsign,
+        team: b.team,
+        isHost: false,
+        isBot: true,
+        weaponId: 'pulse_ar',
+      });
+      p.x = Number(b.x.toFixed(1));
+      p.z = Number(b.z.toFixed(1));
+      room.players.push(p);
     }
-  } else if (existingIdx !== -1) {
-    room.players.splice(existingIdx, 1);
+    return;
   }
+
+  const botTeam = room.mode === 'tdm' ? 'red' : 'none';
+  const botWeapon = room.mode === 'overdrive' ? 'rhino' : 'viper';
+  room.players.push(
+    createPlayer({
+      id: BOT_ID,
+      callsign: room.mode === 'overdrive' ? 'APEX-BOT' : 'SIM-TARGET',
+      team: botTeam,
+      isHost: false,
+      isBot: true,
+      weaponId: botWeapon,
+    })
+  );
 }
 
 function serializeRoom(room) {
@@ -97,6 +190,8 @@ function serializeRoom(room) {
     autoReturnAt: room.autoReturnAt,
     testBotEnabled: room.testBotEnabled,
     maxPlayers: getMaxPlayersForMode(room.mode),
+    arenaRadius: room.arenaRadius || 100,
+    zone: room.mode === 'royale' ? serializeZone(room.zone) : undefined,
     players: room.players,
     teamScores: room.teamScores,
     winner: room.winner,
@@ -107,7 +202,18 @@ function startFreshRound(room) {
   syncTestBot(room);
   room.status = 'playing';
   room.round = (room.round || 0) + 1;
-  room.timeRemaining = room.matchDuration;
+  if (room.mode === 'royale') {
+    const r = clampArenaRadius(room.arenaRadius || 100);
+    room.arenaRadius = r;
+    const prevLat = room.zone?.centerLat ?? room.arenaLat ?? null;
+    const prevLng = room.zone?.centerLng ?? room.arenaLng ?? null;
+    room.zone = createInitialZoneState(r, prevLat, prevLng);
+    // Total match runtime = 60s hide + sum of hold/shrink phases (340s total)
+    room.timeRemaining = ROYALE_HIDE_SECONDS + ROYALE_PHASES.reduce((sum, ph) => sum + ph.holdSec + ph.shrinkSec, 0);
+  } else {
+    room.zone = undefined;
+    room.timeRemaining = room.matchDuration;
+  }
   room.autoReturnAt = undefined;
   room.teamScores = { blue: 0, red: 0 };
   room.winner = undefined;
@@ -122,6 +228,7 @@ function startFreshRound(room) {
     p.streak = 0;
     p.alive = true;
     p.respawnAt = 0;
+    p.outsideZone = false;
     if (room.mode === 'overdrive') p.weaponId = 'rhino';
   });
   io.to(room.code).emit('match_started', serializeRoom(room));
@@ -148,6 +255,11 @@ function broadcastRoom(room) {
 }
 
 function assignTeamForJoin(room, requestedTeam) {
+  if (room.mode === 'royale') {
+    if (ROYALE_SQUADS.includes(requestedTeam)) return requestedTeam;
+    const counts = Object.fromEntries(ROYALE_SQUADS.map((s) => [s, room.players.filter((p) => !p.isBot && p.team === s).length]));
+    return ROYALE_SQUADS.reduce((best, s) => (counts[s] < counts[best] ? s : best), 'alpha');
+  }
   if (room.mode !== 'tdm') return 'none';
   if (requestedTeam === 'blue' || requestedTeam === 'red') return requestedTeam;
   const blueCount = room.players.filter((p) => p.team === 'blue').length;
@@ -156,6 +268,13 @@ function assignTeamForJoin(room, requestedTeam) {
 }
 
 function computeWinner(room) {
+  if (room.mode === 'royale') {
+    const alive = room.players.filter((p) => p.alive);
+    const squads = [...new Set(alive.map((p) => p.team).filter((t) => ROYALE_SQUADS.includes(t)))];
+    if (squads.length === 1) return { type: 'team', label: `SQUAD ${squads[0].toUpperCase()} VICTORY!` };
+    if (alive.length === 1) return { type: 'player', label: `${alive[0].callsign} VICTORY!` };
+    if (alive.length === 0) return { type: 'draw', label: 'ZONE CLAIMED ALL' };
+  }
   if (room.mode === 'tdm') {
     if (room.teamScores.blue > room.teamScores.red) return { type: 'team', label: 'BLUE TEAM VICTORY' };
     if (room.teamScores.red > room.teamScores.blue) return { type: 'team', label: 'RED TEAM VICTORY' };
@@ -195,6 +314,7 @@ function leaveCurrentRoom(socket) {
 function normalizeMode(m) {
   if (m === 'tdm') return 'tdm';
   if (m === 'overdrive') return 'overdrive';
+  if (m === 'royale') return 'royale';
   return 'ffa';
 }
 
@@ -215,10 +335,11 @@ io.on('connection', (socket) => {
     const code = generateRoomCode();
     const mode = normalizeMode(payload.mode);
     const duration = Math.max(60, Math.min(600, Number(payload.matchDuration) || DEFAULT_MATCH_DURATION));
+    const arenaRadius = clampArenaRadius(payload.arenaRadius || 100);
     const hostPlayer = createPlayer({
       id: socket.id,
       callsign: payload.callsign || 'HOST',
-      team: mode === 'tdm' ? 'blue' : 'none',
+      team: mode === 'tdm' ? 'blue' : mode === 'royale' ? 'alpha' : 'none',
       isHost: true,
       weaponId: mode === 'overdrive' ? 'rhino' : payload.weaponId || 'viper',
     });
@@ -233,6 +354,10 @@ io.on('connection', (socket) => {
       round: 0,
       autoReturnAt: undefined,
       testBotEnabled: Boolean(payload.testBotEnabled),
+      arenaRadius,
+      arenaLat: null,
+      arenaLng: null,
+      zone: mode === 'royale' ? createInitialZoneState(arenaRadius) : undefined,
       players: [hostPlayer],
       teamScores: { blue: 0, red: 0 },
       winner: undefined,
@@ -286,15 +411,26 @@ io.on('connection', (socket) => {
     if (typeof payload.weaponId === 'string' && room.mode !== 'overdrive') player.weaponId = payload.weaponId;
     if (typeof payload.ready === 'boolean') player.ready = payload.ready;
     if (room.mode === 'tdm' && (payload.team === 'blue' || payload.team === 'red')) player.team = payload.team;
+    if (room.mode === 'royale' && ROYALE_SQUADS.includes(payload.team)) player.team = payload.team;
 
     if (room.hostId === socket.id && room.status === 'lobby') {
-      if (payload.mode === 'ffa' || payload.mode === 'tdm' || payload.mode === 'overdrive') {
+      if (payload.mode === 'ffa' || payload.mode === 'tdm' || payload.mode === 'overdrive' || payload.mode === 'royale') {
         room.mode = payload.mode;
         room.players.forEach((p, idx) => {
           if (room.mode === 'overdrive') p.weaponId = 'rhino';
-          if (p.isBot) p.team = room.mode === 'tdm' ? 'red' : 'none';
-          else p.team = room.mode === 'tdm' ? (idx % 2 === 0 ? 'blue' : 'red') : 'none';
+          if (p.isBot) return;
+          if (room.mode === 'tdm') p.team = idx % 2 === 0 ? 'blue' : 'red';
+          else if (room.mode === 'royale') p.team = ROYALE_SQUADS[idx % ROYALE_SQUADS.length];
+          else p.team = 'none';
         });
+        room.zone = room.mode === 'royale' ? createInitialZoneState(room.arenaRadius || 100, room.arenaLat, room.arenaLng) : undefined;
+        syncTestBot(room);
+      }
+      if (payload.arenaRadius !== undefined) {
+        room.arenaRadius = clampArenaRadius(payload.arenaRadius);
+        if (room.mode === 'royale') {
+          room.zone = createInitialZoneState(room.arenaRadius, room.arenaLat, room.arenaLng);
+        }
       }
       if (typeof payload.testBotEnabled === 'boolean') {
         room.testBotEnabled = payload.testBotEnabled;
@@ -304,6 +440,55 @@ io.on('connection', (socket) => {
 
     if (typeof ack === 'function') ack({ ok: true, room: serializeRoom(room) });
     broadcastRoom(room);
+  });
+
+  socket.on('set_arena_center', (payload = {}, ack) => {
+    const code = socketToRoom.get(socket.id);
+    const room = code ? rooms.get(code) : null;
+    if (!room || room.hostId !== socket.id) return;
+    const lat = Number(payload.lat);
+    const lng = Number(payload.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+    room.arenaLat = lat;
+    room.arenaLng = lng;
+    if (room.zone) {
+      room.zone.centerLat = lat;
+      room.zone.centerLng = lng;
+    }
+    if (typeof ack === 'function') ack({ ok: true, room: serializeRoom(room) });
+    broadcastRoom(room);
+  });
+
+  socket.on('player_position', (payload = {}) => {
+    const code = socketToRoom.get(socket.id);
+    const room = code ? rooms.get(code) : null;
+    if (!room || room.mode !== 'royale') return;
+    const p = room.players.find((pl) => pl.id === socket.id);
+    if (!p) return;
+    const maxTrack = (room.arenaRadius || 100) * 2.5;
+    const x = Number(payload.x);
+    const z = Number(payload.z);
+    if (Number.isFinite(x) && Number.isFinite(z)) {
+      p.x = Number(Math.max(-maxTrack, Math.min(maxTrack, x)).toFixed(1));
+      p.z = Number(Math.max(-maxTrack, Math.min(maxTrack, z)).toFixed(1));
+    }
+    if (Number.isFinite(Number(payload.heading))) p.heading = Number(payload.heading);
+    if (Number.isFinite(Number(payload.accuracy))) p.gpsAccuracy = Math.round(Number(payload.accuracy));
+  });
+
+  socket.on('skip_hide_phase', () => {
+    const code = socketToRoom.get(socket.id);
+    const room = code ? rooms.get(code) : null;
+    if (!room || room.hostId !== socket.id || room.mode !== 'royale' || room.status !== 'playing' || !room.zone) return;
+    if (room.zone.phase === 0) {
+      room.zone.phase = 1;
+      room.zone.phaseLabel = `${ROYALE_PHASES[0].label} HOLD`;
+      room.zone.phaseTimeRemaining = ROYALE_PHASES[0].holdSec;
+      room.zone._phaseTotalSec = ROYALE_PHASES[0].holdSec;
+      room.zone.shrinking = false;
+      room.zone.damagePerSec = ROYALE_PHASES[0].dps;
+      broadcastRoom(room);
+    }
   });
 
   socket.on('start_match', (_payload, ack) => {
@@ -343,16 +528,22 @@ io.on('connection', (socket) => {
       return;
     }
 
+    // Safety-lock all weapons during Zone Royale's 1-minute HIDE & POSITION phase!
+    if (room.mode === 'royale' && room.zone && room.zone.phase === 0) {
+      if (typeof ack === 'function') ack({ ok: false, hit: false, error: 'HIDE_PHASE' });
+      return;
+    }
+
     let target = null;
-    if (payload.isBotTarget || payload.targetId === BOT_ID) {
-      target = room.players.find((p) => p.id === BOT_ID);
-    } else if (payload.targetId) {
+    if (payload.targetId) {
       target = room.players.find((p) => p.id === payload.targetId && p.id !== socket.id);
+    } else if (payload.isBotTarget) {
+      target = room.players.find((p) => p.isBot && p.alive) || room.players.find((p) => p.id === BOT_ID);
     }
     if (!target) {
       const enemies = room.players.filter((p) => {
         if (p.id === socket.id || !p.alive) return false;
-        if (room.mode === 'tdm' && attacker.team !== 'none' && p.team === attacker.team) return false;
+        if ((room.mode === 'tdm' || room.mode === 'royale') && attacker.team !== 'none' && p.team === attacker.team) return false;
         return true;
       });
       target = enemies[0] || null;
@@ -363,7 +554,7 @@ io.on('connection', (socket) => {
       return;
     }
 
-    if (room.mode === 'tdm' && attacker.team !== 'none' && target.team === attacker.team) {
+    if ((room.mode === 'tdm' || room.mode === 'royale') && attacker.team !== 'none' && target.team === attacker.team) {
       if (typeof ack === 'function') ack({ ok: false, hit: false });
       return;
     }
@@ -387,12 +578,13 @@ io.on('connection', (socket) => {
     attacker.score += headshot ? 15 : 10;
 
     let eliminated = false;
+    const isRoyale = room.mode === 'royale';
     if (target.hp <= 0 && target.alive) {
       eliminated = true;
       target.alive = false;
       target.deaths += 1;
       target.streak = 0;
-      target.respawnAt = Date.now() + RESPAWN_LOCKOUT_MS;
+      target.respawnAt = isRoyale ? 0 : Date.now() + RESPAWN_LOCKOUT_MS;
       attacker.kills += 1;
       attacker.streak += 1;
       if (headshot) attacker.headshots += 1;
@@ -422,8 +614,18 @@ io.on('connection', (socket) => {
         shield: target.shield,
         headshot,
         eliminated,
-        respawnSeconds: eliminated ? RESPAWN_LOCKOUT_MS / 1000 : 0,
+        respawnSeconds: eliminated && !isRoyale ? RESPAWN_LOCKOUT_MS / 1000 : 0,
       });
+    }
+
+    if (isRoyale && eliminated) {
+      const aliveSquads = new Set(room.players.filter((p) => p.alive).map((p) => p.team));
+      if (aliveSquads.size <= 1) {
+        room.status = 'ended';
+        room.winner = computeWinner(room);
+        room.autoReturnAt = Date.now() + 15000;
+        io.to(room.code).emit('match_ended', serializeRoom(room));
+      }
     }
 
     broadcastRoom(room);
@@ -462,15 +664,125 @@ setInterval(() => {
     if (room.status !== 'playing') continue;
     let changed = false;
 
-    for (const p of room.players) {
-      if (!p.alive && p.respawnAt > 0 && now >= p.respawnAt) {
-        p.alive = true;
-        p.hp = MAX_HP;
-        p.shield = MAX_SHIELD;
-        p.respawnAt = 0;
-        changed = true;
-        if (!p.isBot) io.to(p.id).emit('player_respawned', { hp: p.hp, shield: p.shield });
+    if (room.mode !== 'royale') {
+      for (const p of room.players) {
+        if (!p.alive && p.respawnAt > 0 && now >= p.respawnAt) {
+          p.alive = true;
+          p.hp = MAX_HP;
+          p.shield = MAX_SHIELD;
+          p.respawnAt = 0;
+          changed = true;
+          if (!p.isBot) io.to(p.id).emit('player_respawned', { hp: p.hp, shield: p.shield });
+        }
       }
+    } else if (room.zone) {
+      // Advance Zone Royale 1-min Hide Phase & shrinking Blue Zone phases!
+      const z = room.zone;
+      z.phaseTimeRemaining = Math.max(0, z.phaseTimeRemaining - 1);
+      if (z.phase === 0) {
+        if (z.phaseTimeRemaining <= 0) {
+          const ph = ROYALE_PHASES[0];
+          z.phase = 1;
+          z.shrinking = false;
+          z.phaseLabel = `${ph.label} HOLD`;
+          z.phaseTimeRemaining = ph.holdSec;
+          z._phaseTotalSec = ph.holdSec;
+          z.damagePerSec = ph.dps;
+        }
+      } else {
+        const phIdx = Math.min(ROYALE_PHASES.length - 1, z.phase - 1);
+        const ph = ROYALE_PHASES[phIdx];
+        if (z.shrinking) {
+          const progress = z._phaseTotalSec > 0 ? Math.min(1, 1 - z.phaseTimeRemaining / z._phaseTotalSec) : 1;
+          z.currentCenter.x = z._startCenter.x + (z.nextCenter.x - z._startCenter.x) * progress;
+          z.currentCenter.z = z._startCenter.z + (z.nextCenter.z - z._startCenter.z) * progress;
+          z.currentRadius = z._startRadius + (z.nextRadius - z._startRadius) * progress;
+          if (z.phaseTimeRemaining <= 0) {
+            if (z.phase < ROYALE_PHASES.length) {
+              z.phase += 1;
+              const nextPh = ROYALE_PHASES[z.phase - 1];
+              z.shrinking = false;
+              z.phaseLabel = `${nextPh.label} HOLD`;
+              z.phaseTimeRemaining = nextPh.holdSec;
+              z._phaseTotalSec = nextPh.holdSec;
+              z.damagePerSec = nextPh.dps;
+              z.nextRadius = Number((z.arenaRadius * nextPh.nextRatio).toFixed(1));
+              z.nextCenter = pickRandomNextCircle(z.currentCenter, z.currentRadius, z.nextRadius, z.arenaRadius);
+            } else {
+              z.currentRadius = 0;
+              z.phaseLabel = 'FINAL COLLAPSE';
+            }
+          }
+        } else if (z.phaseTimeRemaining <= 0) {
+          z.shrinking = true;
+          z.phaseLabel = `${ph.label} CLOSING`;
+          z.phaseTimeRemaining = ph.shrinkSec;
+          z._phaseTotalSec = ph.shrinkSec;
+          z._startCenter = { x: z.currentCenter.x, z: z.currentCenter.z };
+          z._startRadius = z.currentRadius;
+        }
+      }
+
+      // Gently move alive AI squad bots toward the safe circle + apply Blue Zone / 100m boundary damage!
+      let someoneEliminatedByZone = false;
+      for (const p of room.players) {
+        if (!p.alive) continue;
+        if (p.isBot && z.phase >= 0) {
+          const dNext = Math.hypot((p.x || 0) - z.nextCenter.x, (p.z || 0) - z.nextCenter.z);
+          if (dNext > z.nextRadius * 0.78 && dNext > 0.5) {
+            const step = Math.min(dNext, 2.2);
+            p.x = Number(((p.x || 0) + ((z.nextCenter.x - (p.x || 0)) / dNext) * step).toFixed(1));
+            p.z = Number(((p.z || 0) + ((z.nextCenter.z - (p.z || 0)) / dNext) * step).toFixed(1));
+          }
+        }
+        const distSafe = Math.hypot((p.x || 0) - z.currentCenter.x, (p.z || 0) - z.currentCenter.z);
+        const distArena = Math.hypot(p.x || 0, p.z || 0);
+        const outArena = distArena > z.arenaRadius;
+        const outBlue = z.phase > 0 && distSafe > z.currentRadius;
+        p.outsideZone = outArena || outBlue;
+        if (p.outsideZone && !p.isBot) {
+          const dmg = outArena ? Math.max(z.damagePerSec, 12) : z.damagePerSec;
+          if (dmg > 0) {
+            p.hp = Math.max(0, p.hp - dmg);
+            const elim = p.hp <= 0;
+            if (elim) {
+              p.alive = false;
+              p.deaths += 1;
+              someoneEliminatedByZone = true;
+              io.to(room.code).emit('kill_feed', {
+                id: `zone-${Date.now()}-${p.id}`,
+                killer: outArena ? 'BOUNDARY' : 'BLUE ZONE',
+                victim: p.callsign,
+                weapon: 'STORM',
+                timestamp: Date.now(),
+              });
+            }
+            io.to(p.id).emit('player_damaged', {
+              attackerId: '__ZONE__',
+              attackerCallsign: outArena ? 'ARENA BOUNDARY' : 'BLUE ZONE',
+              damage: dmg,
+              hp: p.hp,
+              shield: p.shield,
+              headshot: false,
+              eliminated: elim,
+              respawnSeconds: 0,
+            });
+          }
+        }
+      }
+
+      if (someoneEliminatedByZone && z.phase > 0) {
+        const aliveSquads = new Set(room.players.filter((p) => p.alive).map((p) => p.team));
+        if (aliveSquads.size <= 1) {
+          room.status = 'ended';
+          room.winner = computeWinner(room);
+          room.autoReturnAt = Date.now() + 15000;
+          io.to(room.code).emit('match_ended', serializeRoom(room));
+          broadcastRoom(room);
+          continue;
+        }
+      }
+      changed = true;
     }
 
     room.timeRemaining = Math.max(0, room.timeRemaining - 1);
