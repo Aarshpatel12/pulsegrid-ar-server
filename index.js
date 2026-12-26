@@ -30,6 +30,29 @@ const io = new Server(server, {
 
 const rooms = new Map();
 const socketToRoom = new Map();
+const lastShotAt = new Map(); // Anti-cheat server-side fire-rate limiter
+const lastPosAt = new Map();  // Rate limit GPS/position packets per socket
+
+const MAX_DAMAGE_BY_WEAPON = {
+  viper: 65,
+  onyx: 85,
+  pulse_ar: 60,
+  plasma_smg: 48,
+  volt_shotgun: 135,
+  phantom_burst: 120,
+  rail_sniper: 215,
+  rhino: 75,
+};
+const MIN_SHOT_MS_BY_WEAPON = {
+  viper: 110,
+  onyx: 170,
+  pulse_ar: 65,
+  plasma_smg: 45,
+  volt_shotgun: 380,
+  phantom_burst: 180,
+  rail_sniper: 550,
+  rhino: 40,
+};
 
 function getMaxPlayersForMode(mode) {
   if (mode === 'royale') return 16; // 4 squads × 4 players
@@ -460,6 +483,9 @@ io.on('connection', (socket) => {
   });
 
   socket.on('player_position', (payload = {}) => {
+    const nowMs = Date.now();
+    if (nowMs - (lastPosAt.get(socket.id) || 0) < 250) return;
+    lastPosAt.set(socket.id, nowMs);
     const code = socketToRoom.get(socket.id);
     const room = code ? rooms.get(code) : null;
     if (!room || room.mode !== 'royale') return;
@@ -534,6 +560,16 @@ io.on('connection', (socket) => {
       return;
     }
 
+    // Server-side anti-cheat fire-rate guard (prevents modified clients spamming instant-kill shots!)
+    const wId = String(payload.weaponId || '');
+    const nowMs = Date.now();
+    const minInterval = MIN_SHOT_MS_BY_WEAPON[wId] ?? 55;
+    if (nowMs - (lastShotAt.get(socket.id) || 0) < minInterval) {
+      if (typeof ack === 'function') ack({ ok: false, hit: false, error: 'RATE_LIMITED' });
+      return;
+    }
+    lastShotAt.set(socket.id, nowMs);
+
     let target = null;
     if (payload.targetId) {
       target = room.players.find((p) => p.id === payload.targetId && p.id !== socket.id);
@@ -559,7 +595,8 @@ io.on('connection', (socket) => {
       return;
     }
 
-    const rawDamage = Math.max(5, Math.min(220, Number(payload.damage) || 25));
+    const weaponCap = MAX_DAMAGE_BY_WEAPON[wId] ?? 180;
+    const rawDamage = Math.max(5, Math.min(weaponCap, Number(payload.damage) || 25));
     const distance = Math.max(1, Math.min(60, Number(payload.distance) || 6));
     const headshot = Boolean(payload.headshot);
     const falloff = distance > 18 ? Math.max(0.65, 1 - (distance - 18) * 0.015) : 1;
@@ -649,8 +686,16 @@ io.on('connection', (socket) => {
     sendRoomToLobby(room);
   });
 
-  socket.on('leave_room', () => leaveCurrentRoom(socket));
-  socket.on('disconnect', () => leaveCurrentRoom(socket));
+  socket.on('leave_room', () => {
+    lastShotAt.delete(socket.id);
+    lastPosAt.delete(socket.id);
+    leaveCurrentRoom(socket);
+  });
+  socket.on('disconnect', () => {
+    lastShotAt.delete(socket.id);
+    lastPosAt.delete(socket.id);
+    leaveCurrentRoom(socket);
+  });
 });
 
 setInterval(() => {
