@@ -8,9 +8,21 @@ const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_HP = 150;
 const MAX_SHIELD = 100;
 const RESPAWN_LOCKOUT_MS = 5000;
+const REVIVE_DURATION_SEC = 6;
+const REVIVE_MAX_DIST_M = 12;
+const KNOCK_BLEED_PER_SEC = 3;
+const AIRDROP_MAX_DIST_M = 14;
+const AIRDROP_INTERVAL_SEC = 45;
+const AIRDROP_DESCENT_MPS = 4;
 const DEFAULT_MATCH_DURATION = 180;
 const ROYALE_HIDE_SECONDS = 60;
 const ROYALE_SQUADS = ['alpha', 'bravo', 'charlie', 'delta'];
+const AIRDROP_LOOT_POOL = [
+  { rewardType: 'armor', label: 'LVL-3 ARMOR + FULL HP' },
+  { rewardType: 'weapon', weaponId: 'rail_sniper', label: 'LONGSHOT .50 SNIPER' },
+  { rewardType: 'weapon', weaponId: 'rhino', label: 'M-134 VULCAN MINIGUN' },
+  { rewardType: 'supply', label: 'MEDKIT + 2 NADES + BOOST' },
+];
 const ROYALE_PHASES = [
   { holdSec: 30, shrinkSec: 40, nextRatio: 0.6, dps: 4, label: 'PHASE 1' },
   { holdSec: 25, shrinkSec: 35, nextRatio: 0.3, dps: 8, label: 'PHASE 2' },
@@ -173,6 +185,10 @@ function createPlayer({ id, callsign, team, isHost = false, isBot = false, weapo
     headshots: 0,
     streak: 0,
     alive: true,
+    knocked: false,
+    knockHp: 0,
+    revivingBy: null,
+    reviveProgress: 0,
     respawnAt: 0,
     weaponId: weaponId || 'viper',
     outfitColor: OUTFIT_COLOR_IDS.includes(outfitColor) ? outfitColor : 'red',
@@ -226,7 +242,74 @@ function syncTestBot(room) {
   );
 }
 
+function serializeAirdrop(d) {
+  return {
+    id: d.id,
+    x: Number(d.x.toFixed(1)),
+    z: Number(d.z.toFixed(1)),
+    altitude: Number(Math.max(0, d.altitude).toFixed(1)),
+    looted: Boolean(d.looted),
+    lootLabel: d.lootLabel,
+    weaponId: d.weaponId,
+  };
+}
+
+function spawnAirdrop(room) {
+  if (!room.zone) return;
+  const active = (room.airdrops || []).filter((d) => !d.looted);
+  if (active.length >= 2) return;
+  const r = Math.max(8, room.zone.currentRadius * 0.65);
+  const angle = Math.random() * Math.PI * 2;
+  const dist = Math.random() * r;
+  const x = room.zone.currentCenter.x + Math.cos(angle) * dist;
+  const z = room.zone.currentCenter.z + Math.sin(angle) * dist;
+  const pick = AIRDROP_LOOT_POOL[Math.floor(Math.random() * AIRDROP_LOOT_POOL.length)];
+  const drop = {
+    id: `drop-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    x,
+    z,
+    altitude: 60,
+    looted: false,
+    rewardType: pick.rewardType,
+    weaponId: pick.weaponId,
+    lootLabel: pick.label,
+  };
+  room.airdrops = [...active, drop];
+  io.to(room.code).emit('kill_feed', {
+    id: `drop-kf-${Date.now()}`,
+    killer: 'COMMAND',
+    victim: 'SUPPLY DROP INBOUND',
+    weapon: 'AIRDROP',
+    timestamp: Date.now(),
+  });
+}
+
+function checkRoyaleMatchEnd(room) {
+  if (room.mode !== 'royale' || room.status !== 'playing') return false;
+  const standingSquads = new Set(room.players.filter((p) => p.alive && !p.knocked).map((p) => p.team));
+  const anyAliveSquads = new Set(room.players.filter((p) => p.alive).map((p) => p.team));
+  if (anyAliveSquads.size <= 1 || standingSquads.size === 0) {
+    // Eliminate any remaining knocked players from losing squads
+    const winTeam = standingSquads.size === 1 ? [...standingSquads][0] : null;
+    if (winTeam) {
+      room.players.forEach((p) => {
+        if (p.alive && p.knocked && p.team !== winTeam) {
+          p.alive = false;
+          p.knocked = false;
+        }
+      });
+    }
+    room.status = 'ended';
+    room.winner = computeWinner(room);
+    room.autoReturnAt = Date.now() + 15000;
+    io.to(room.code).emit('match_ended', serializeRoom(room));
+    return true;
+  }
+  return false;
+}
+
 function serializeRoom(room) {
+  const now = Date.now();
   return {
     code: room.code,
     mode: room.mode,
@@ -240,6 +323,8 @@ function serializeRoom(room) {
     maxPlayers: getMaxPlayersForMode(room.mode),
     arenaRadius: room.arenaRadius || 100,
     zone: room.mode === 'royale' ? serializeZone(room.zone) : undefined,
+    airdrops: room.mode === 'royale' ? (room.airdrops || []).filter((d) => !d.looted).map(serializeAirdrop) : undefined,
+    pings: room.mode === 'royale' ? (room.pings || []).filter((pg) => now - pg.createdAt < 18000) : undefined,
     players: room.players,
     teamScores: room.teamScores,
     winner: room.winner,
@@ -250,6 +335,9 @@ function startFreshRound(room) {
   syncTestBot(room);
   room.status = 'playing';
   room.round = (room.round || 0) + 1;
+  room.airdrops = [];
+  room.pings = [];
+  room._dropCooldownSec = 10;
   if (room.mode === 'royale') {
     const r = clampArenaRadius(room.arenaRadius || 100);
     room.arenaRadius = r;
@@ -275,6 +363,10 @@ function startFreshRound(room) {
     p.headshots = 0;
     p.streak = 0;
     p.alive = true;
+    p.knocked = false;
+    p.knockHp = 0;
+    p.revivingBy = null;
+    p.reviveProgress = 0;
     p.respawnAt = 0;
     p.outsideZone = false;
     if (room.mode === 'overdrive') p.weaponId = 'rhino';
@@ -288,10 +380,16 @@ function sendRoomToLobby(room) {
   room.timeRemaining = room.matchDuration;
   room.autoReturnAt = undefined;
   room.winner = undefined;
+  room.airdrops = [];
+  room.pings = [];
   room.players.forEach((p) => {
     p.hp = MAX_HP;
     p.shield = MAX_SHIELD;
     p.alive = true;
+    p.knocked = false;
+    p.knockHp = 0;
+    p.revivingBy = null;
+    p.reviveProgress = 0;
     p.respawnAt = 0;
   });
   io.to(room.code).emit('returned_to_lobby', serializeRoom(room));
@@ -407,6 +505,9 @@ io.on('connection', (socket) => {
       arenaLat: null,
       arenaLng: null,
       zone: mode === 'royale' ? createInitialZoneState(arenaRadius) : undefined,
+      airdrops: [],
+      pings: [],
+      _dropCooldownSec: 10,
       players: [hostPlayer],
       teamScores: { blue: 0, red: 0 },
       winner: undefined,
@@ -543,8 +644,147 @@ io.on('connection', (socket) => {
       room.zone._phaseTotalSec = ROYALE_PHASES[0].holdSec;
       room.zone.shrinking = false;
       room.zone.damagePerSec = ROYALE_PHASES[0].dps;
+      room._dropCooldownSec = 6;
       broadcastRoom(room);
     }
+  });
+
+  // Squad Revive Start/Cancel (PUBG-style 6s revive for knocked teammates!)
+  socket.on('revive_start', (payload = {}, ack) => {
+    const code = socketToRoom.get(socket.id);
+    const room = code ? rooms.get(code) : null;
+    if (!room || room.status !== 'playing') return;
+    const reviver = room.players.find((p) => p.id === socket.id);
+    const target = room.players.find((p) => p.id === payload.targetId);
+    if (!reviver || !target || !reviver.alive || reviver.knocked || !target.alive || !target.knocked || reviver.id === target.id) {
+      if (typeof ack === 'function') ack({ ok: false, error: 'INVALID_TARGET' });
+      return;
+    }
+    if (reviver.team !== target.team || reviver.team === 'none') {
+      if (typeof ack === 'function') ack({ ok: false, error: 'NOT_TEAMMATE' });
+      return;
+    }
+    if (room.mode === 'royale' && typeof reviver.gpsAccuracy === 'number' && reviver.gpsAccuracy <= 20 && typeof target.gpsAccuracy === 'number' && target.gpsAccuracy <= 20) {
+      const dist = Math.hypot((target.x || 0) - (reviver.x || 0), (target.z || 0) - (reviver.z || 0));
+      if (dist > REVIVE_MAX_DIST_M) {
+        if (typeof ack === 'function') ack({ ok: false, error: 'TOO_FAR' });
+        return;
+      }
+    }
+    target.revivingBy = reviver.id;
+    target.reviveProgress = target.reviveProgress || 0;
+    broadcastRoom(room);
+    if (typeof ack === 'function') ack({ ok: true });
+  });
+
+  socket.on('revive_cancel', () => {
+    const code = socketToRoom.get(socket.id);
+    const room = code ? rooms.get(code) : null;
+    if (!room) return;
+    let changed = false;
+    room.players.forEach((p) => {
+      if (p.revivingBy === socket.id) {
+        p.revivingBy = null;
+        p.reviveProgress = 0;
+        changed = true;
+      }
+    });
+    if (changed) broadcastRoom(room);
+  });
+
+  // Supply Airdrop Loot Claim
+  socket.on('claim_airdrop', (payload = {}, ack) => {
+    const code = socketToRoom.get(socket.id);
+    const room = code ? rooms.get(code) : null;
+    if (!room || room.mode !== 'royale' || room.status !== 'playing') {
+      if (typeof ack === 'function') ack({ ok: false });
+      return;
+    }
+    const p = room.players.find((pl) => pl.id === socket.id);
+    const drop = (room.airdrops || []).find((d) => d.id === payload.crateId && !d.looted);
+    if (!p || !p.alive || p.knocked || !drop || drop.altitude > 4) {
+      if (typeof ack === 'function') ack({ ok: false, error: 'UNAVAILABLE' });
+      return;
+    }
+    const dist = Math.hypot((p.x || 0) - drop.x, (p.z || 0) - drop.z);
+    if (dist > AIRDROP_MAX_DIST_M) {
+      if (typeof ack === 'function') ack({ ok: false, error: 'TOO_FAR' });
+      return;
+    }
+    drop.looted = true;
+    let weaponId = undefined;
+    let healBonus = false;
+    let grenadesBonus = 0;
+    const coinsBonus = 75;
+    if (drop.rewardType === 'armor') {
+      p.hp = MAX_HP;
+      p.shield = MAX_SHIELD;
+    } else if (drop.rewardType === 'weapon' && drop.weaponId) {
+      weaponId = drop.weaponId;
+      p.weaponId = drop.weaponId;
+      p.shield = Math.min(MAX_SHIELD, p.shield + 50);
+    } else {
+      healBonus = true;
+      grenadesBonus = 2;
+      p.hp = Math.min(MAX_HP, p.hp + 60);
+    }
+    p.score += 120;
+    io.to(room.code).emit('kill_feed', {
+      id: `loot-${Date.now()}`,
+      killer: p.callsign,
+      victim: drop.lootLabel,
+      weapon: 'AIRDROP',
+      team: p.team,
+      timestamp: Date.now(),
+    });
+    const reward = { crateId: drop.id, label: drop.lootLabel, weaponId, healBonus, grenadesBonus, coinsBonus, hp: p.hp, shield: p.shield };
+    io.to(p.id).emit('airdrop_claimed', reward);
+    broadcastRoom(room);
+    if (typeof ack === 'function') ack({ ok: true, reward });
+  });
+
+  // Squad Map Ping Marker
+  socket.on('squad_ping', (payload = {}) => {
+    const code = socketToRoom.get(socket.id);
+    const room = code ? rooms.get(code) : null;
+    if (!room || room.mode !== 'royale') return;
+    const p = room.players.find((pl) => pl.id === socket.id);
+    if (!p) return;
+    const x = Number(payload.x);
+    const z = Number(payload.z);
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return;
+    room.pings = (room.pings || []).filter((pg) => pg.by !== p.callsign && Date.now() - pg.createdAt < 18000);
+    room.pings.push({
+      id: `pg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      team: p.team,
+      x: Number(x.toFixed(1)),
+      z: Number(z.toFixed(1)),
+      by: p.callsign,
+      createdAt: Date.now(),
+    });
+    broadcastRoom(room);
+  });
+
+  // Server-synced Heal / Boost items (so teammates see live HP/Shield bars refill!)
+  socket.on('use_heal', (payload = {}, ack) => {
+    const code = socketToRoom.get(socket.id);
+    const room = code ? rooms.get(code) : null;
+    if (!room || room.status !== 'playing') return;
+    const p = room.players.find((pl) => pl.id === socket.id);
+    if (!p || !p.alive || p.knocked) {
+      if (typeof ack === 'function') ack({ ok: false });
+      return;
+    }
+    const kind = String(payload.kind || '');
+    if (kind === 'bandage') p.hp = Math.min(120, p.hp + 35);
+    else if (kind === 'medkit') p.hp = MAX_HP;
+    else if (kind === 'drink') p.shield = Math.min(MAX_SHIELD, p.shield + 55);
+    else {
+      if (typeof ack === 'function') ack({ ok: false });
+      return;
+    }
+    broadcastRoom(room);
+    if (typeof ack === 'function') ack({ ok: true, hp: p.hp, shield: p.shield });
   });
 
   socket.on('start_match', (_payload, ack) => {
@@ -579,7 +819,7 @@ io.on('connection', (socket) => {
     }
 
     const attacker = room.players.find((p) => p.id === socket.id);
-    if (!attacker || !attacker.alive) {
+    if (!attacker || !attacker.alive || attacker.knocked) {
       if (typeof ack === 'function') ack({ ok: false, hit: false });
       return;
     }
@@ -655,44 +895,79 @@ io.on('connection', (socket) => {
     const falloff = distance > 18 ? Math.max(0.65, 1 - (distance - 18) * 0.015) : 1;
     const finalDamage = Math.round(rawDamage * falloff * (headshot ? 1.5 : 1));
 
-    const shielded = target.shield > 0;
+    const shielded = target.shield > 0 && !target.knocked;
     let remainingDmg = finalDamage;
-    if (target.shield > 0) {
-      const absorbed = Math.min(target.shield, remainingDmg);
-      target.shield -= absorbed;
-      remainingDmg -= absorbed;
+    if (target.knocked) {
+      target.knockHp = Math.max(0, (target.knockHp || 0) - Math.round(finalDamage * 0.9));
+      if (target.knockHp <= 0) target.hp = 0;
+    } else {
+      if (target.shield > 0) {
+        const absorbed = Math.min(target.shield, remainingDmg);
+        target.shield -= absorbed;
+        remainingDmg -= absorbed;
+      }
+      if (remainingDmg > 0) target.hp = Math.max(0, target.hp - remainingDmg);
     }
-    if (remainingDmg > 0) target.hp = Math.max(0, target.hp - remainingDmg);
 
     attacker.damageDealt += finalDamage;
     attacker.score += headshot ? 15 : 10;
 
     let eliminated = false;
+    let knockedNow = false;
     const isRoyale = room.mode === 'royale';
+    const isTeamMode = room.mode === 'tdm' || isRoyale;
+    const hasStandingMate =
+      isTeamMode &&
+      !target.isBot &&
+      room.players.some((pl) => pl.id !== target.id && pl.team === target.team && pl.alive && !pl.knocked);
+
     if (target.hp <= 0 && target.alive) {
-      eliminated = true;
-      target.alive = false;
-      target.deaths += 1;
-      target.streak = 0;
-      target.respawnAt = isRoyale ? 0 : Date.now() + RESPAWN_LOCKOUT_MS;
-      attacker.kills += 1;
-      attacker.streak += 1;
-      if (headshot) attacker.headshots += 1;
-      attacker.score += headshot ? 150 : 100;
+      if (!target.knocked && hasStandingMate) {
+        // KNOCKED DOWN — teammate can revive within bleed-out timer!
+        target.knocked = true;
+        target.knockHp = 100;
+        target.hp = 1;
+        target.revivingBy = null;
+        target.reviveProgress = 0;
+        knockedNow = true;
+        io.to(room.code).emit('kill_feed', {
+          id: `knk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          killer: attacker.callsign,
+          victim: `${target.callsign} (KNOCKED)`,
+          weapon: String(payload.weaponName || payload.weaponId || 'LASER').toUpperCase(),
+          headshot,
+          team: attacker.team,
+          timestamp: Date.now(),
+        });
+      } else {
+        eliminated = true;
+        target.alive = false;
+        target.knocked = false;
+        target.knockHp = 0;
+        target.revivingBy = null;
+        target.reviveProgress = 0;
+        target.deaths += 1;
+        target.streak = 0;
+        target.respawnAt = isRoyale ? 0 : Date.now() + RESPAWN_LOCKOUT_MS;
+        attacker.kills += 1;
+        attacker.streak += 1;
+        if (headshot) attacker.headshots += 1;
+        attacker.score += headshot ? 150 : 100;
 
-      if (room.mode === 'tdm' && (attacker.team === 'blue' || attacker.team === 'red')) {
-        room.teamScores[attacker.team] += 1;
+        if (room.mode === 'tdm' && (attacker.team === 'blue' || attacker.team === 'red')) {
+          room.teamScores[attacker.team] += 1;
+        }
+
+        io.to(room.code).emit('kill_feed', {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          killer: attacker.callsign,
+          victim: target.callsign,
+          weapon: String(payload.weaponName || payload.weaponId || 'LASER').toUpperCase(),
+          headshot,
+          team: attacker.team,
+          timestamp: Date.now(),
+        });
       }
-
-      io.to(room.code).emit('kill_feed', {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        killer: attacker.callsign,
-        victim: target.callsign,
-        weapon: String(payload.weaponName || payload.weaponId || 'LASER').toUpperCase(),
-        headshot,
-        team: attacker.team,
-        timestamp: Date.now(),
-      });
     }
 
     if (!target.isBot) {
@@ -703,24 +978,20 @@ io.on('connection', (socket) => {
         hp: target.hp,
         shield: target.shield,
         headshot,
+        knocked: target.knocked,
+        knockHp: target.knockHp,
         eliminated,
         respawnSeconds: eliminated && !isRoyale ? RESPAWN_LOCKOUT_MS / 1000 : 0,
       });
     }
 
-    if (isRoyale && eliminated) {
-      const aliveSquads = new Set(room.players.filter((p) => p.alive).map((p) => p.team));
-      if (aliveSquads.size <= 1) {
-        room.status = 'ended';
-        room.winner = computeWinner(room);
-        room.autoReturnAt = Date.now() + 15000;
-        io.to(room.code).emit('match_ended', serializeRoom(room));
-      }
+    if (isRoyale && (eliminated || knockedNow)) {
+      checkRoyaleMatchEnd(room);
     }
 
     broadcastRoom(room);
     if (typeof ack === 'function') {
-      ack({ ok: true, hit: true, shielded, eliminated, finalDamage, headshot });
+      ack({ ok: true, hit: true, shielded, knocked: knockedNow, eliminated, finalDamage, headshot });
     }
   });
 
@@ -766,6 +1037,10 @@ setInterval(() => {
       for (const p of room.players) {
         if (!p.alive && p.respawnAt > 0 && now >= p.respawnAt) {
           p.alive = true;
+          p.knocked = false;
+          p.knockHp = 0;
+          p.revivingBy = null;
+          p.reviveProgress = 0;
           p.hp = MAX_HP;
           p.shield = MAX_SHIELD;
           p.respawnAt = 0;
@@ -773,7 +1048,63 @@ setInterval(() => {
           if (!p.isBot) io.to(p.id).emit('player_respawned', { hp: p.hp, shield: p.shield });
         }
       }
-    } else if (room.zone) {
+    }
+
+    // Tick active revives & knocked bleed-out across ALL squad modes (TDM & Royale)!
+    for (const p of room.players) {
+      if (!p.alive || !p.knocked) continue;
+      if (p.revivingBy) {
+        const reviver = room.players.find((r) => r.id === p.revivingBy && r.alive && !r.knocked);
+        if (!reviver) {
+          p.revivingBy = null;
+          p.reviveProgress = 0;
+        } else {
+          p.reviveProgress = Math.min(1, (p.reviveProgress || 0) + 1 / REVIVE_DURATION_SEC);
+          if (p.reviveProgress >= 1) {
+            p.knocked = false;
+            p.knockHp = 0;
+            p.hp = 55;
+            p.revivingBy = null;
+            p.reviveProgress = 0;
+            if (!p.isBot) io.to(p.id).emit('player_respawned', { hp: p.hp, shield: p.shield });
+            io.to(room.code).emit('kill_feed', {
+              id: `rev-${Date.now()}-${p.id}`,
+              killer: reviver.callsign,
+              victim: `REVIVED ${p.callsign}`,
+              weapon: 'REVIVE',
+              team: p.team,
+              timestamp: Date.now(),
+            });
+          }
+          changed = true;
+        }
+      } else {
+        p.knockHp = Math.max(0, (p.knockHp || 0) - KNOCK_BLEED_PER_SEC);
+        changed = true;
+        if (p.knockHp <= 0) {
+          p.alive = false;
+          p.knocked = false;
+          p.deaths += 1;
+          p.respawnAt = room.mode === 'royale' ? 0 : Date.now() + RESPAWN_LOCKOUT_MS;
+          if (!p.isBot) {
+            io.to(p.id).emit('player_damaged', {
+              attackerId: '__BLEED__',
+              attackerCallsign: 'BLED OUT',
+              damage: 0,
+              hp: 0,
+              shield: p.shield,
+              headshot: false,
+              knocked: false,
+              knockHp: 0,
+              eliminated: true,
+              respawnSeconds: room.mode === 'royale' ? 0 : RESPAWN_LOCKOUT_MS / 1000,
+            });
+          }
+        }
+      }
+    }
+
+    if (room.mode === 'royale' && room.zone) {
       // Advance Zone Royale 1-min Hide Phase & shrinking Blue Zone phases!
       const z = room.zone;
       z.phaseTimeRemaining = Math.max(0, z.phaseTimeRemaining - 1);
@@ -869,16 +1200,32 @@ setInterval(() => {
         }
       }
 
-      if (someoneEliminatedByZone && z.phase > 0) {
-        const aliveSquads = new Set(room.players.filter((p) => p.alive).map((p) => p.team));
-        if (aliveSquads.size <= 1) {
-          room.status = 'ended';
-          room.winner = computeWinner(room);
-          room.autoReturnAt = Date.now() + 15000;
-          io.to(room.code).emit('match_ended', serializeRoom(room));
-          broadcastRoom(room);
-          continue;
+      // Advance falling Supply Airdrops & spawn new crates inside the Safe Zone!
+      if (z.phase > 0) {
+        if (room.airdrops && room.airdrops.length > 0) {
+          for (const drop of room.airdrops) {
+            if (!drop.looted && drop.altitude > 0) {
+              drop.altitude = Math.max(0, drop.altitude - AIRDROP_DESCENT_MPS);
+              changed = true;
+            }
+          }
         }
+        room._dropCooldownSec = (room._dropCooldownSec ?? 15) - 1;
+        if (room._dropCooldownSec <= 0) {
+          room._dropCooldownSec = AIRDROP_INTERVAL_SEC;
+          spawnAirdrop(room);
+          changed = true;
+        }
+      }
+      if (room.pings && room.pings.length > 0) {
+        const before = room.pings.length;
+        room.pings = room.pings.filter((pg) => now - pg.createdAt < 18000);
+        if (room.pings.length !== before) changed = true;
+      }
+
+      if (someoneEliminatedByZone && z.phase > 0 && checkRoyaleMatchEnd(room)) {
+        broadcastRoom(room);
+        continue;
       }
       changed = true;
     }
