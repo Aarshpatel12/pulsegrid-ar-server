@@ -1060,7 +1060,7 @@ setInterval(() => {
           p.reviveProgress = 0;
         } else {
           p.reviveProgress = Math.min(1, (p.reviveProgress || 0) + 1 / REVIVE_DURATION_SEC);
-          if (p.reviveProgress >= 1) {
+          if (p.reviveProgress >= 0.999) {
             p.knocked = false;
             p.knockHp = 0;
             p.hp = 55;
