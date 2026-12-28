@@ -53,6 +53,30 @@ const MIN_SHOT_MS_BY_WEAPON = {
   rail_sniper: 550,
   rhino: 40,
 };
+const MAX_RANGE_BY_WEAPON = {
+  viper: 45,
+  onyx: 45,
+  pulse_ar: 85,
+  plasma_smg: 48,
+  volt_shotgun: 24,
+  phantom_burst: 90,
+  rail_sniper: 150,
+  rhino: 70,
+};
+const OUTFIT_COLOR_IDS = ['red', 'blue', 'green', 'yellow', 'orange', 'pink', 'black', 'white'];
+
+function pickUniqueOutfitColor(room, requested) {
+  if (typeof requested === 'string' && OUTFIT_COLOR_IDS.includes(requested)) return requested;
+  const used = new Set(room ? room.players.filter((p) => !p.isBot).map((p) => p.outfitColor) : []);
+  return OUTFIT_COLOR_IDS.find((c) => !used.has(c)) || OUTFIT_COLOR_IDS[0];
+}
+
+function angleDeltaRad(a, b) {
+  let d = (a - b) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return Math.abs(d);
+}
 
 function getMaxPlayersForMode(mode) {
   if (mode === 'royale') return 16; // 4 squads × 4 players
@@ -130,7 +154,7 @@ function generateRoomCode() {
   return `X${Math.floor(100 + Math.random() * 900)}`;
 }
 
-function createPlayer({ id, callsign, team, isHost = false, isBot = false, weaponId = 'viper' }) {
+function createPlayer({ id, callsign, team, isHost = false, isBot = false, weaponId = 'viper', outfitColor = 'red' }) {
   return {
     id,
     callsign: String(callsign || 'OPERATOR').toUpperCase().slice(0, 14),
@@ -151,6 +175,7 @@ function createPlayer({ id, callsign, team, isHost = false, isBot = false, weapo
     alive: true,
     respawnAt: 0,
     weaponId: weaponId || 'viper',
+    outfitColor: OUTFIT_COLOR_IDS.includes(outfitColor) ? outfitColor : 'red',
     x: 0,
     z: 0,
     heading: 0,
@@ -365,6 +390,7 @@ io.on('connection', (socket) => {
       team: mode === 'tdm' ? 'blue' : mode === 'royale' ? 'alpha' : 'none',
       isHost: true,
       weaponId: mode === 'overdrive' ? 'rhino' : payload.weaponId || 'viper',
+      outfitColor: pickUniqueOutfitColor(null, payload.outfitColor),
     });
 
     const room = {
@@ -415,6 +441,7 @@ io.on('connection', (socket) => {
       team: assignTeamForJoin(room, payload.team),
       isHost: false,
       weaponId: room.mode === 'overdrive' ? 'rhino' : payload.weaponId || 'viper',
+      outfitColor: pickUniqueOutfitColor(room, payload.outfitColor),
     });
     room.players.push(player);
     socketToRoom.set(socket.id, code);
@@ -433,6 +460,9 @@ io.on('connection', (socket) => {
 
     if (typeof payload.weaponId === 'string' && room.mode !== 'overdrive') player.weaponId = payload.weaponId;
     if (typeof payload.ready === 'boolean') player.ready = payload.ready;
+    if (typeof payload.outfitColor === 'string' && OUTFIT_COLOR_IDS.includes(payload.outfitColor)) {
+      player.outfitColor = payload.outfitColor;
+    }
     if (room.mode === 'tdm' && (payload.team === 'blue' || payload.team === 'red')) player.team = payload.team;
     if (room.mode === 'royale' && ROYALE_SQUADS.includes(payload.team)) player.team = payload.team;
 
@@ -570,29 +600,52 @@ io.on('connection', (socket) => {
     }
     lastShotAt.set(socket.id, nowMs);
 
+    // STRICT TARGET RESOLUTION: NEVER fall back to damaging a random enemies[0] player!
+    // Prevents shooting bystanders/parents/strangers in the room from hitting real players.
     let target = null;
     if (payload.targetId) {
       target = room.players.find((p) => p.id === payload.targetId && p.id !== socket.id);
     } else if (payload.isBotTarget) {
       target = room.players.find((p) => p.isBot && p.alive) || room.players.find((p) => p.id === BOT_ID);
     }
+
     if (!target) {
-      const enemies = room.players.filter((p) => {
-        if (p.id === socket.id || !p.alive) return false;
-        if ((room.mode === 'tdm' || room.mode === 'royale') && attacker.team !== 'none' && p.team === attacker.team) return false;
-        return true;
-      });
-      target = enemies[0] || null;
-    }
-
-    if (!target || !target.alive) {
-      if (typeof ack === 'function') ack({ ok: false, hit: false });
+      if (typeof ack === 'function') ack({ ok: false, hit: false, error: 'NO_TARGET_LOCK' });
       return;
     }
-
+    if (!target.alive) {
+      if (typeof ack === 'function') ack({ ok: false, hit: false, error: 'TARGET_ELIMINATED' });
+      return;
+    }
     if ((room.mode === 'tdm' || room.mode === 'royale') && attacker.team !== 'none' && target.team === attacker.team) {
-      if (typeof ack === 'function') ack({ ok: false, hit: false });
+      if (typeof ack === 'function') ack({ ok: false, hit: false, error: 'FRIENDLY_FIRE' });
       return;
+    }
+
+    // GPS Compass Bearing & Range Sanity Check (Zone Royale real-world matches)
+    if (
+      room.mode === 'royale' &&
+      !target.isBot &&
+      typeof attacker.gpsAccuracy === 'number' &&
+      attacker.gpsAccuracy <= 30 &&
+      typeof target.gpsAccuracy === 'number' &&
+      target.gpsAccuracy <= 30
+    ) {
+      const dx = (target.x || 0) - (attacker.x || 0);
+      const dz = (target.z || 0) - (attacker.z || 0);
+      const gpsDist = Math.hypot(dx, dz);
+      const maxRange = MAX_RANGE_BY_WEAPON[wId] ?? 85;
+      if (gpsDist > maxRange) {
+        if (typeof ack === 'function') ack({ ok: false, hit: false, error: 'OUT_OF_RANGE' });
+        return;
+      }
+      if (gpsDist >= 8 && Number.isFinite(attacker.heading)) {
+        const bearing = Math.atan2(dx, -dz);
+        if (angleDeltaRad(attacker.heading, bearing) > 1.05) {
+          if (typeof ack === 'function') ack({ ok: false, hit: false, error: 'WRONG_DIRECTION' });
+          return;
+        }
+      }
     }
 
     const weaponCap = MAX_DAMAGE_BY_WEAPON[wId] ?? 180;
